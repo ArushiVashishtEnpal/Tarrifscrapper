@@ -299,10 +299,18 @@ class DataQualityCleanup {
                     }
                 }
 
-                // Look for ökostrom
-                if (this.isOekostromRow(firstCell) && this.containsPrice(secondCell)) {
+                // PRIORITY 1: Look for explicit ökostrom
+                if (this.isExplicitOekostromRow(firstCell) && this.containsPrice(secondCell)) {
                     const price = this.parsePrice(secondCell);
-                    if (price && this.isReasonablePrice(price) && !oekoPrice) {
+                    if (price && this.isReasonablePrice(price)) {
+                        oekoPrice = price; // Override any previous öko price
+                    }
+                }
+
+                // PRIORITY 2: Store generic cheapest as fallback
+                if (!oekoPrice && this.isGenericCheapestRow(firstCell) && this.containsPrice(secondCell)) {
+                    const price = this.parsePrice(secondCell);
+                    if (price && this.isReasonablePrice(price)) {
                         oekoPrice = price;
                     }
                 }
@@ -337,6 +345,11 @@ class DataQualityCleanup {
             {
                 type: 'oeko',
                 regex: /(?:ökostrom)[:\s]*.*?(\d+[,.]?\d*)\s*(?:euro|eur|€|cent|ct)?\s*(?:pro\s*)?(?:pro\s+)?kWh/gi
+            },
+            // Accept generic wording for cheapest provider as öko candidate when combined with pro kWh
+            {
+                type: 'oeko',
+                regex: /(?:günstigster\s+stromanbieter|günstigster\s+anbieter)[:\s]*.*?(\d+[,.]?\d*)\s*(?:euro|eur|€|cent|ct)?\s*(?:pro\s*)?(?:pro\s+)?kWh/gi
             }
         ];
 
@@ -381,7 +394,7 @@ class DataQualityCleanup {
                         }
                     }
                     
-                    if (elementText.includes('ökostrom')) {
+                    if (elementText.includes('ökostrom') || elementText.toLowerCase().includes('günstigster stromanbieter')) {
                         const price = this.parsePrice(elementText);
                         if (price && this.isReasonablePrice(price) && !oekoPrice) {
                             oekoPrice = price;
@@ -390,6 +403,78 @@ class DataQualityCleanup {
                 });
             }
         });
+
+        // Narrative text fallback: use labeled patterns first, then conservative min/max heuristic
+        if (!lokalerPrice || !oekoPrice) {
+            // Labeled narrative: Grundversorgung / lokaler vs. günstigster Anbieter / Ökostrom
+            const labeledFind = (regexes) => {
+                for (const rx of regexes) {
+                    const m = rx.exec(pageText);
+                    if (m) {
+                        let val = parseFloat((m[2] || m[1]).replace(',', '.'));
+                        const unit = (m[3] || m[2] || '').toLowerCase();
+                        if (unit.includes('cent') || unit.includes('ct')) val = val / 100;
+                        if (!isNaN(val)) return val;
+                    }
+                }
+                return null;
+            };
+
+            const grundRegexes = [
+                /grundversorgung[^\d]{0,120}(\d+[,.]?\d*)\s*(Cent|ct|Euro|EUR|€)\s*(?:pro\s*)?kWh/i,
+                /(lokaler\s+versorger|grundversorger)[^\d]{0,120}(\d+[,.]?\d*)\s*(Cent|ct|Euro|EUR|€)\s*(?:pro\s*)?kWh/i
+            ];
+            const oekoRegexes = [
+                /(günstigster\s+(?:ökostrom|stromanbieter|anbieter))[^\d]{0,120}(\d+[,.]?\d*)\s*(Cent|ct|Euro|EUR|€)\s*(?:pro\s*)?kWh/i,
+                /(ökostrom)[^\d]{0,120}(\d+[,.]?\d*)\s*(Cent|ct|Euro|EUR|€)\s*(?:pro\s*)?kWh/i
+            ];
+
+            const labeledLokaler = labeledFind(grundRegexes);
+            const labeledOeko = labeledFind(oekoRegexes);
+
+            if (!lokalerPrice && labeledLokaler && this.isReasonablePrice(labeledLokaler)) {
+                lokalerPrice = labeledLokaler;
+            }
+            if (!oekoPrice && labeledOeko && this.isReasonablePrice(labeledOeko)) {
+                oekoPrice = labeledOeko;
+            }
+
+            // If still missing one, consider conservative heuristic over page-wide mentions
+            if (!lokalerPrice || !oekoPrice) {
+                const priceMentions = [];
+                const euroPattern = /(\d+[,.]?\d*)\s*(?:Euro|EUR|€)\s*(?:pro\s*)?kWh/gi;
+                const centPattern = /(\d+[,.]?\d*)\s*(?:Cent|ct)\s*(?:pro\s*)?kWh/gi;
+
+                let m;
+                while ((m = euroPattern.exec(pageText)) !== null) {
+                    const val = parseFloat(m[1].replace(',', '.'));
+                    if (!isNaN(val)) priceMentions.push(val);
+                }
+                while ((m = centPattern.exec(pageText)) !== null) {
+                    let val = parseFloat(m[1].replace(',', '.'));
+                    if (!isNaN(val)) priceMentions.push(val / 100);
+                }
+
+                if (priceMentions.length >= 1) {
+                    const maxVal = Math.max(...priceMentions);
+                    const minVal = Math.min(...priceMentions);
+                    if (!lokalerPrice && this.isReasonablePrice(maxVal)) {
+                        lokalerPrice = maxVal;
+                    }
+                    if (!oekoPrice && this.isReasonablePrice(minVal)) {
+                        oekoPrice = minVal;
+                    }
+                }
+            }
+
+            // If values are nearly equal (≤ 0.01€), avoid assigning both from heuristic
+            if (lokalerPrice && oekoPrice && Math.abs(lokalerPrice - oekoPrice) <= 0.01) {
+                // Prefer keeping lokaler and clearing oeko unless oeko came from labeled match
+                if (!labeledOeko) {
+                    oekoPrice = null;
+                }
+            }
+        }
 
         return { lokaler: lokalerPrice, oeko: oekoPrice };
     }
@@ -400,17 +485,19 @@ class DataQualityCleanup {
     isComparisonTable(tableText) {
         const comparisonIndicators = [
             'lichtblick', 'e.on', 'vattenfall', 'enbw', 'rwe', 'eprimo',
-            'anbieter', 'tarife', 'vergleich', 'ranking'
+            'anbieter', 'tarife', 'vergleich', 'ranking', '/ jahr', 'jahr', 'jähr'
         ];
         const lowerText = tableText.toLowerCase();
         return comparisonIndicators.some(indicator => lowerText.includes(indicator));
     }
 
     isComplexRow(rowText) {
-        return rowText.length > 150 || 
-               rowText.includes('Anbieter') || 
-               rowText.includes('Tarif') ||
-               rowText.includes('Vertragslaufzeit');
+        const t = rowText.toLowerCase();
+        // Don't reject rows with provider info - we need those for extraction
+        // Only reject truly massive comparison tables or annual cost rows
+        return t.length > 400 || 
+               t.includes('vertragslaufzeit') ||
+               t.includes('/ jahr');
     }
 
     isLokalerVersorgerRow(cellText) {
@@ -423,15 +510,27 @@ class DataQualityCleanup {
     isOekostromRow(cellText) {
         return cellText.includes('ökostrom') ||
                cellText.includes('günstigster ökostrom') ||
-               cellText.includes('ökostromtarif');
+               cellText.includes('ökostromtarif') ||
+               cellText.includes('günstigster stromanbieter');
+    }
+
+    isExplicitOekostromRow(cellText) {
+        return cellText.includes('günstigster ökostrom') ||
+               cellText.includes('ökostromtarif') ||
+               cellText.includes('günstigster ökostromanbieter') ||
+               cellText.includes('ökostrom');
+    }
+
+    isGenericCheapestRow(cellText) {
+        return cellText.includes('günstigster stromanbieter') ||
+               cellText.includes('günstigster anbieter');
     }
 
     containsPrice(text) {
-        return text.includes('pro kWh') || 
-               text.includes('kWh') ||
-               text.includes('€') ||
-               text.includes('euro') ||
-               text.includes('cent');
+        const t = text.toLowerCase();
+        // Only consider explicit per-kWh mentions; exclude annual cost lines
+        if (t.includes('jahr') || t.includes('/ jahr')) return false;
+        return t.includes('pro kwh') || t.includes(' kwh');
     }
 
     isReasonablePrice(price) {
@@ -444,6 +543,9 @@ class DataQualityCleanup {
      */
     parsePrice(text) {
         if (!text) return null;
+        const lower = text.toLowerCase();
+        // Discard obvious annual cost lines
+        if (lower.includes('jahr') && !lower.includes('pro kwh')) return null;
         
         const patterns = [
             // Euro per kWh formats
@@ -509,10 +611,17 @@ class DataQualityCleanup {
             console.log(`   🌐 Re-scraping: ${entry.source_url}`);
             
             const response = await axios.get(entry.source_url, {
-                timeout: 15000,
+                timeout: 20000,
                 headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-                }
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+                    'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
+                    'Accept-Encoding': 'gzip, deflate, br',
+                    'Connection': 'keep-alive',
+                    'Cache-Control': 'no-cache'
+                },
+                maxRedirects: 5,
+                validateStatus: (status) => (status >= 200 && status < 400) || status === 404
             });
 
             const extractedPrices = await this.extractPricesFromPage(
